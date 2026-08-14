@@ -1,0 +1,253 @@
+name: Temporary Secure RDP
+
+on:
+  workflow_dispatch:
+
+# Minimal permissions.
+# Tailscale workload identity federation requires id-token: write.
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  secure-rdp:
+    runs-on: windows-latest
+
+    # GitHub-hosted runners have a maximum job execution time of 6 hours.
+    timeout-minutes: 350
+
+    steps:
+      # ------------------------------------------------------------
+      # 1. Enable Windows Remote Desktop securely
+      # ------------------------------------------------------------
+      - name: Configure Windows RDP
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          # Enable Remote Desktop.
+          Set-ItemProperty `
+            -Path "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server" `
+            -Name "fDenyTSConnections" `
+            -Value 0
+
+          # KEEP Network Level Authentication enabled.
+          Set-ItemProperty `
+            -Path "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp" `
+            -Name "UserAuthentication" `
+            -Value 1
+
+          # Use the standard RDP security layer.
+          Set-ItemProperty `
+            -Path "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp" `
+            -Name "SecurityLayer" `
+            -Value 1
+
+          # Enable the built-in Remote Desktop firewall rules.
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+
+          # Make sure TermService is running.
+          Set-Service -Name TermService -StartupType Manual
+          Start-Service -Name TermService
+
+          Write-Host "RDP configured with NLA enabled."
+
+      # ------------------------------------------------------------
+      # 2. Create a temporary NON-admin RDP account
+      # ------------------------------------------------------------
+      - name: Create Temporary RDP User
+        shell: powershell
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
+            throw "RDP_PASSWORD GitHub secret is not configured."
+          }
+
+          $securePassword = ConvertTo-SecureString `
+            $env:RDP_PASSWORD `
+            -AsPlainText `
+            -Force
+
+          # Remove an old account if a previous setup left one behind.
+          $existing = Get-LocalUser -Name "RDP" -ErrorAction SilentlyContinue
+
+          if ($existing) {
+            Remove-LocalUser -Name "RDP"
+          }
+
+          New-LocalUser `
+            -Name "RDP" `
+            -Password $securePassword `
+            -AccountNeverExpires `
+            -PasswordNeverExpires:$false `
+            -UserMayNotChangePassword:$true `
+            -Description "Temporary GitHub Actions RDP account"
+
+          # IMPORTANT:
+          # Do NOT add the account to Administrators.
+          Add-LocalGroupMember `
+            -Group "Remote Desktop Users" `
+            -Member "RDP"
+
+          Write-Host "Temporary RDP user created."
+
+      # ------------------------------------------------------------
+      # 3. Connect the GitHub runner to Tailscale
+      # ------------------------------------------------------------
+      #
+      # Recommended setup:
+      #
+      # Tailscale:
+      #   - Create tag:ci
+      #   - Configure workload identity federation
+      #
+      # GitHub secrets:
+      #   TS_OAUTH_CLIENT_ID
+      #   TS_AUDIENCE
+      #
+      # See:
+      # https://tailscale.com/docs/integrations/github/github-action
+      # ------------------------------------------------------------
+      - name: Connect to Tailscale
+        uses: tailscale/github-action@v4
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          audience: ${{ secrets.TS_AUDIENCE }}
+          tags: tag:ci
+          version: latest
+
+      # ------------------------------------------------------------
+      # 4. Get the Tailscale IPv4 address
+      # ------------------------------------------------------------
+      - name: Get Tailscale IP
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $tailscale = "$env:ProgramFiles\Tailscale\tailscale.exe"
+
+          if (-not (Test-Path $tailscale)) {
+            throw "Tailscale executable was not found."
+          }
+
+          $ip = & $tailscale ip -4 |
+            Select-Object -First 1
+
+          $ip = $ip.Trim()
+
+          if ($ip -notmatch '^100\.(\d{1,3}\.){2}\d{1,3}$') {
+            throw "Unexpected Tailscale IPv4 address: $ip"
+          }
+
+          "TAILSCALE_IP=$ip" >> $env:GITHUB_ENV
+
+          Write-Host "Tailscale IPv4: $ip"
+
+      # ------------------------------------------------------------
+      # 5. Restrict RDP firewall access to Tailscale traffic
+      # ------------------------------------------------------------
+      - name: Restrict RDP Firewall
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          # Disable the broad built-in RDP rules.
+          Disable-NetFirewallRule -DisplayGroup "Remote Desktop"
+
+          # Remove our rule if it already exists.
+          Remove-NetFirewallRule `
+            -DisplayName "RDP - Tailscale Only" `
+            -ErrorAction SilentlyContinue
+
+          # Allow TCP/3389 only through the Tailscale adapter.
+          New-NetFirewallRule `
+            -DisplayName "RDP - Tailscale Only" `
+            -Direction Inbound `
+            -Action Allow `
+            -Protocol TCP `
+            -LocalPort 3389 `
+            -InterfaceAlias "Tailscale" `
+            -Profile Any
+
+          Write-Host "RDP is restricted to the Tailscale interface."
+
+      # ------------------------------------------------------------
+      # 6. Verify RDP locally
+      # ------------------------------------------------------------
+      - name: Verify RDP
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $result = Test-NetConnection `
+            -ComputerName $env:TAILSCALE_IP `
+            -Port 3389 `
+            -WarningAction SilentlyContinue
+
+          if (-not $result.TcpTestSucceeded) {
+            throw "RDP TCP/3389 is not reachable."
+          }
+
+          Write-Host "RDP connectivity verified."
+
+      # ------------------------------------------------------------
+      # 7. Display connection information WITHOUT the password
+      # ------------------------------------------------------------
+      - name: Show RDP Connection Information
+        shell: powershell
+        run: |
+          Write-Host ""
+          Write-Host "========================================"
+          Write-Host "       TEMPORARY RDP ACCESS"
+          Write-Host "========================================"
+          Write-Host "Address : $env:TAILSCALE_IP"
+          Write-Host "Username: RDP"
+          Write-Host "Password: The RDP_PASSWORD GitHub secret"
+          Write-Host "NLA     : Enabled"
+          Write-Host "Admin   : No"
+          Write-Host "Network : Tailscale only"
+          Write-Host "========================================"
+          Write-Host ""
+
+      # ------------------------------------------------------------
+      # 8. Keep the runner alive
+      # ------------------------------------------------------------
+      - name: Maintain RDP Session
+        shell: powershell
+        run: |
+          while ($true) {
+            Write-Host "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] RDP session active."
+            Start-Sleep -Seconds 60
+          }
+
+      # ------------------------------------------------------------
+      # 9. Cleanup even when the job is cancelled
+      # ------------------------------------------------------------
+      - name: Cleanup RDP
+        if: always()
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "SilentlyContinue"
+
+          Write-Host "Cleaning up temporary RDP configuration..."
+
+          # Remove temporary firewall rule.
+          Remove-NetFirewallRule `
+            -DisplayName "RDP - Tailscale Only"
+
+          # Disable Remote Desktop.
+          Set-ItemProperty `
+            -Path "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server" `
+            -Name "fDenyTSConnections" `
+            -Value 1
+
+          # Remove temporary RDP account.
+          Remove-LocalUser -Name "RDP"
+
+          # Stop Remote Desktop service.
+          Stop-Service -Name TermService -Force
+
+          Write-Host "RDP cleanup complete."
